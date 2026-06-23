@@ -1,61 +1,86 @@
 import torch
-import torch.nn.functional as F
+import torch.nn as nn
+from torch.nn import functional as F
 
-text = """
-O God, O God!
-How weary, stale, flat and unprofitable,
-Seem to me all the uses of this world!
-"""
-chars = sorted(list(set(text)))
-vocab_size = len(chars)
+class CausalAttentionHead(nn.Module):
+    """
+    Phase 3: A single attention head that calculates context 
+    while using a causal mask to prevent looking into the future.
+    """
+    def __init__(self, n_embd, head_size, block_size):
+        super().__init__()
+        # Linear projection layers for Queries, Keys, and Values
+        self.key = nn.Linear(n_embd, head_size, bias=False)
+        self.query = nn.Linear(n_embd, head_size, bias=False)
+        self.value = nn.Linear(n_embd, head_size, bias=False)
+        
+        # Causal mask registry (lower-triangular matrix)
+        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)))
 
-stoi = {ch: i for i, ch in enumerate(chars)}
-itos = {i: ch for i, ch in enumerate(chars)}
+    def forward(self, x):
+        B, T, C = x.shape
+        
+        # Emit vectors
+        k = self.key(x)   # (B, T, head_size)
+        q = self.query(x) # (B, T, head_size)
+        v = self.value(x) # (B, T, head_size)
+        
+        # Calculate raw Attention Scores: (B, T, head_size) @ (B, head_size, T) -> (B, T, T)
+        wei = q @ k.transpose(-2, -1) * (k.shape[-1] ** -0.5)
+        
+        # Apply Causal Mask (Blindfold the future elements with negative infinity)
+        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))
+        
+        # Convert raw scores to clean probability percentages
+        wei = F.softmax(wei, dim=-1)
+        
+        # Apply percentages to the values: (B, T, T) @ (B, T, head_size) -> (B, T, head_size)
+        out = wei @ v
+        return out
 
-def encode(s):
-    return [stoi[c] for c in s]
 
-def decode(l):
-    return ''.join([itos[i] for i in l])
+class MultiHeadAttention(nn.Module):
+    """
+    Phase 3: Multiple attention heads running in parallel 
+    to gather context from different perspectives.
+    """
+    def __init__(self, num_heads, head_size, n_embd, block_size):
+        super().__init__()
+        # Run independent heads simultaneously
+        self.heads = nn.ModuleList([CausalAttentionHead(n_embd, head_size, block_size) for _ in range(num_heads)])
 
-secret_message = "O God!"
-encode_message = encode(secret_message)
+    def forward(self, x):
+        # Concatenate outputs side-by-side along the channel/dimension axis
+        return torch.cat([h(x) for h in self.heads], dim=-1)
 
-X = torch.tensor(encode_message, dtype=torch.long)
 
-vocab_size = len(stoi)
-n_emnd = 16
+class Phase3BaselineModel(nn.Module):
+    """
+    Combines Phase 1, Phase 2, and Phase 3 together.
+    """
+    def __init__(self, vocab_size, n_embd, block_size, num_heads, head_size):
+        super().__init__()
+        # Phase 2: Token and Position Embedding Tables
+        self.token_embedding_table = nn.Embedding(vocab_size, n_embd)
+        self.position_embedding_table = nn.Embedding(block_size, n_embd)
+        
+        # Phase 3: Multi-Head Attention layer
+        self.attention_mechanism = MultiHeadAttention(num_heads, head_size, n_embd, block_size)
+        
+        # Final output layer to map back to vocabulary space
+        self.lm_head = nn.Linear(n_embd, vocab_size)
 
-C = torch.randn((vocab_size, n_emnd))
-
-emb = C[X]
-print(f"Embedding shape: {emb.shape}")
-print(f"The vector for 'O' (the first character) is:\n{emb[0]}")
-
-torch.manual_seed(1337)
-B, T, C, = 1, 6, 16
-X = torch.randn(B, T, C)
-head_size = 8
-
-Wq = torch.randn((C, head_size))
-Wk = torch.randn((C, head_size))
-Wv = torch.randn((C, head_size))
-
-Q = X @ Wq
-K = X @ Wk
-V = X @ Wv
-
-wei = Q @ K.transpose(-2, -1)
-wei = wei * (head_size ** -0.5)
-
-tril = torch.tril(torch.ones(T, T))
-
-wei = wei.masked_fill(tril == 0, float('-inf'))
-print("Masked attention weights (before softmax):")
-print(wei[0])
-
-wei = F.softmax(wei, dim=-1)
-print("\nFinal attention weights (after softmax):")
-print(wei[0])
-
-out = wei @ V
+    def forward(self, idx):
+        B, T = idx.shape
+        
+        # 1. Look up Token and Position Embeddings
+        tok_emb = self.token_embedding_table(idx) # Shape: (B, T, n_embd)
+        pos_emb = self.position_embedding_table(torch.arange(T)) # Shape: (T, n_embd)
+        x = tok_emb + pos_emb # Combined representation: (B, T, n_embd)
+        
+        # 2. Pass through parallel Attention Heads
+        x = self.attention_mechanism(x) # Shape: (B, T, n_embd)
+        
+        # 3. Project back to vocabulary dimensions (Logits)
+        logits = self.lm_head(x) # Shape: (B, T, vocab_size)
+        return logits
